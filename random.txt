@@ -1,0 +1,18 @@
+Make a app where user will input pictures of HSC bangla physics book chapter. 
+Each chapter can contain average 50-70 pages.
+User will upload all images at once. Then he can view these serially and make some sorting if needed. Then he will allow the app to process.
+App will send these images one by one to groq llm - "meta-llama/llama-4-maverick-17b-128e-instruct" and extract texts from these pages. It will add those pages texts one by one. 
+
+User will upload the lesson names serialwise, on which serial they appear in the book(keep a option to add these).
+Finally user will get the json. User must be able to edit and download the json. 
+   
+
+
+   ১। বলের স্বজ্ঞাতমূলক ধারণা
+   ২। মৌলিক বল
+   ৩। নিউটন এর গতিসূত্র
+   ৪। নিউটন এর প্রথম গতিসূত্র
+   ৫। নিউটন এর দ্বিতীয় গতিসূত্র  ঃ বলের পরিমাপ
+   ৬। নিউটনের তৃতীয় গতিসূত্র ও রৈখিক ভরবেগের নিত্যতা
+   ৭। ভরবেগের নিত্যতা বা সংরক্ষন
+   ৮। নিউটন এর গতিসূত্র ও ভরবেগের নিত্যতা সূত্রের কয়েকটি ব্যবহার 
