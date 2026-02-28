@@ -30,6 +30,9 @@ function App() {
   const [ocrText, setOcrText] = useState('')
   const [ocrLoading, setOcrLoading] = useState(false)
   const [ocrError, setOcrError] = useState('')
+  const [fixingText, setFixingText] = useState(false)
+  const [splitPreview, setSplitPreview] = useState(null)
+  const [splitError, setSplitError] = useState('')
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState('')
   const [autoSaveStatus, setAutoSaveStatus] = useState('')
@@ -505,6 +508,100 @@ function App() {
     }
   }
 
+  // Preview how text will be split by $$$$$$ markers
+  const updateSplitPreview = useCallback((text) => {
+    const DELIMITER = '$$$$$$'
+    if (!text.includes(DELIMITER)) {
+      setSplitPreview(null)
+      return
+    }
+    const parts = text.split(DELIMITER)
+    const lessonParts = parts.slice(1) // skip preamble
+    setSplitPreview({
+      preamble: parts[0].trim(),
+      lessonParts: lessonParts.map((p, i) => ({
+        index: i,
+        lessonName: lessonNames[i] || `(Lesson ${i + 1} — not defined)`,
+        preview: p.trim().slice(0, 200) + (p.trim().length > 200 ? '...' : ''),
+        charCount: p.trim().length,
+        matched: i < lessonNames.length,
+      })),
+      markerCount: lessonParts.length,
+      lessonCount: lessonNames.length,
+      isValid: lessonParts.length === lessonNames.length,
+    })
+  }, [lessonNames])
+
+  // Update preview whenever OCR text or lessons change
+  useEffect(() => {
+    updateSplitPreview(ocrText)
+  }, [ocrText, updateSplitPreview])
+
+  const insertMarker = () => {
+    setOcrText((prev) => prev + '\n$$$$$$\n')
+  }
+
+  const manualSplit = async () => {
+    if (!selectedChapterId) {
+      setSplitError('Please select a chapter')
+      return
+    }
+    if (lessonNames.length === 0) {
+      setSplitError('Add at least one lesson name first')
+      return
+    }
+    if (!ocrText.includes('$$$$$$')) {
+      setSplitError('No $$$$$$ markers found in the text')
+      return
+    }
+    setSplitError('')
+    try {
+      const response = await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/manual-split`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: ocrText }),
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        setSplitError(data.message || data.error || 'Split failed')
+        return
+      }
+      // Refresh JSON
+      fetchJson(selectedChapterId)
+      fetchStatus(selectedChapterId)
+      setSplitError('')
+    } catch {
+      setSplitError('Network error during split')
+    }
+  }
+
+  const fixTextWithLlm = async () => {
+    if (!selectedChapterId || !ocrText.trim()) {
+      setOcrError('Load OCR text first')
+      return
+    }
+    setFixingText(true)
+    setOcrError('')
+    try {
+      const response = await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/fix-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: ocrText, model: structuringModel }),
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        setOcrError(data.message || data.error || 'Fix text failed')
+        setFixingText(false)
+        return
+      }
+      setOcrText(data.text)
+      setFixingText(false)
+    } catch {
+      setOcrError('Network error during text fixing')
+      setFixingText(false)
+    }
+  }
+
   const addLesson = async () => {
     const trimmed = lessonInput.trim()
     if (!trimmed) return
@@ -928,17 +1025,72 @@ function App() {
       </section>
 
       <section className="section">
-        <h2>OCR Raw Output</h2>
+        <h2>OCR Text &amp; Lesson Splitting</h2>
+        <div className="hint-box">
+          <strong>How to split into lessons:</strong>
+          <ol>
+            <li>Load the OCR text below and review it.</li>
+            <li>Add <code>$$$$$$</code> markers to indicate lesson boundaries.</li>
+            <li>Text before the first marker is ignored (preamble/chapter intro).</li>
+            <li>Text between 1st and 2nd marker = Lesson 1, between 2nd and 3rd = Lesson 2, etc.</li>
+            <li>You need exactly <strong>{lessonNames.length}</strong> marker(s) for your {lessonNames.length} lesson(s).</li>
+            <li>Optionally, use <em>Fix Text with LLM</em> to fix broken sentences/equations before splitting.</li>
+          </ol>
+        </div>
         <div className="editor-actions">
           <button onClick={loadOcrText} disabled={!selectedChapterId || ocrLoading}>
-            {ocrLoading ? 'Loading...' : 'View OCR Text'}
+            {ocrLoading ? 'Loading...' : 'Load OCR Text'}
           </button>
           <button className="primary" onClick={saveOcrText} disabled={!ocrText}>
             Save OCR Text
           </button>
+          <button onClick={insertMarker} disabled={!ocrText} title="Insert $$$$$$ marker at the end">
+            Insert $$$$$$ Marker
+          </button>
+          <button
+            onClick={fixTextWithLlm}
+            disabled={!ocrText || fixingText}
+            title="Send text to LLM to fix broken sentences, equations, and OCR errors"
+          >
+            {fixingText ? 'Fixing...' : 'Fix Text with LLM (Optional)'}
+            {fixingText && <span className="spinner" />}
+          </button>
         </div>
         {ocrError && <div className="error">{ocrError}</div>}
-        <textarea className="ocr-output" value={ocrText} onChange={(e) => setOcrText(e.target.value)} />
+        <textarea className="ocr-output" value={ocrText} onChange={(e) => setOcrText(e.target.value)} placeholder="Load OCR text, then add $$$$$$ markers to separate lessons..." />
+
+        {splitPreview && (
+          <div className="split-preview">
+            <h3>Split Preview</h3>
+            <div className={`split-status ${splitPreview.isValid ? 'valid' : 'invalid'}`}>
+              {splitPreview.isValid
+                ? `✓ ${splitPreview.markerCount} marker(s) found — matches ${splitPreview.lessonCount} lesson(s)`
+                : `✗ ${splitPreview.markerCount} section(s) found but ${splitPreview.lessonCount} lesson(s) defined — need exactly ${splitPreview.lessonCount} marker(s)`}
+            </div>
+            {splitPreview.preamble && (
+              <div className="split-part preamble">
+                <strong>Preamble (ignored):</strong> {splitPreview.preamble.slice(0, 100)}{splitPreview.preamble.length > 100 ? '...' : ''}
+              </div>
+            )}
+            {splitPreview.lessonParts.map((part) => (
+              <div key={part.index} className={`split-part ${part.matched ? '' : 'unmatched'}`}>
+                <strong>{part.lessonName}</strong> — {part.charCount} chars
+                <div className="split-part-preview">{part.preview || '(empty)'}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="editor-actions" style={{ marginTop: '1rem' }}>
+          <button
+            className="primary"
+            onClick={manualSplit}
+            disabled={!ocrText || !splitPreview?.isValid}
+          >
+            Split into Lessons &amp; Generate JSON
+          </button>
+        </div>
+        {splitError && <div className="error">{splitError}</div>}
       </section>
 
       <section className="section">

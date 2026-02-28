@@ -1010,6 +1010,124 @@ app.get('/api/chapters/:id/json/download', ensureChapter, async (req, res, next)
   }
 })
 
+// ── Manual Split: split OCR text by $$$$$$ markers into lessons ──────
+app.post('/api/chapters/:id/process/manual-split', ensureChapter, async (req, res, next) => {
+  try {
+    const { text } = req.body
+    if (typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'MISSING_TEXT' })
+    }
+    const chapter = req.chapter
+    const lessonNames = chapter.lessonNames || []
+    if (lessonNames.length === 0) {
+      return res.status(400).json({ error: 'NO_LESSONS', message: 'Add lesson names first' })
+    }
+
+    const DELIMITER = '$$$$$$'
+    const parts = text.split(DELIMITER)
+
+    // parts[0] = preamble (before first marker, ignored)
+    // parts[1] = Lesson 1, parts[2] = Lesson 2, etc.
+    const lessonParts = parts.slice(1) // skip preamble
+
+    if (lessonParts.length === 0) {
+      return res.status(400).json({
+        error: 'NO_MARKERS',
+        message: 'No $$$$$$ markers found in text. Add at least one marker to indicate where lessons start.',
+      })
+    }
+
+    if (lessonParts.length !== lessonNames.length) {
+      return res.status(400).json({
+        error: 'MARKER_LESSON_MISMATCH',
+        message: `Found ${lessonParts.length} section(s) but ${lessonNames.length} lesson(s) defined. Use exactly ${lessonNames.length} $$$$$$ marker(s).`,
+        found: lessonParts.length,
+        expected: lessonNames.length,
+      })
+    }
+
+    const baseJson = buildBaseJson(chapter, lessonNames)
+    for (let i = 0; i < lessonNames.length; i++) {
+      baseJson.lessons[i].content = (lessonParts[i] || '').trim()
+    }
+
+    const finalJson = JSON.stringify(baseJson, null, 2)
+    const checksum = hashBuffer(Buffer.from(finalJson, 'utf-8'))
+
+    await Chapter.findByIdAndUpdate(chapter._id, {
+      jsonOutput: finalJson,
+      jsonChecksum: checksum,
+      jsonMetadata: { processingTimestamp: new Date(), lessonBoundaries: lessonNames },
+      'processing.structureStatus': 'done',
+      'processing.structureProgress': 100,
+      'processing.lastError': '',
+      'processing.lastUpdated': new Date(),
+    })
+
+    return res.json({ ok: true, json: finalJson, lessonCount: lessonNames.length })
+  } catch (err) {
+    return next(err)
+  }
+})
+
+// ── Fix Text with LLM: optionally clean up OCR text ─────────────────
+app.post('/api/chapters/:id/process/fix-text', ensureChapter, async (req, res, next) => {
+  try {
+    if (!groqApiKeys.length) {
+      return res.status(400).json({ error: 'MISSING_GROQ_KEY' })
+    }
+    const { text, model } = req.body
+    if (typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'MISSING_TEXT' })
+    }
+
+    const modelName = model || req.chapter.structuring?.model || 'moonshotai/kimi-k2-instruct-0905'
+
+    // Split text into manageable chunks for the LLM (max ~3000 chars each)
+    const CHUNK_SIZE = 3000
+    const textChunks = []
+    for (let i = 0; i < text.length; i += CHUNK_SIZE) {
+      textChunks.push(text.slice(i, i + CHUNK_SIZE))
+    }
+
+    let fixedText = ''
+    for (let i = 0; i < textChunks.length; i++) {
+      const chunk = textChunks[i]
+      try {
+        const result = await callGroq({
+          model: modelName,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a text fixer for OCR output of a Bengali Physics textbook.\n'
+                + 'Fix broken sentences, incomplete equations, obvious OCR errors, and formatting inconsistencies.\n'
+                + 'Preserve the meaning and structure exactly. Do NOT add new content, remove content, or rearrange anything.\n'
+                + 'Preserve any $$$$$$ markers exactly as they are — do NOT remove or modify them.\n'
+                + 'Output ONLY the fixed text, nothing else. No explanations, no markdown wrapping.',
+            },
+            {
+              role: 'user',
+              content: chunk,
+            },
+          ],
+          maxTokens: 4096,
+          temperature: 0.1,
+        })
+        fixedText += result.content
+      } catch (err) {
+        logger.warn({ chunkIndex: i, error: err.message }, 'fix_text_chunk_failed')
+        // On failure, keep original chunk
+        fixedText += chunk
+      }
+    }
+
+    return res.json({ ok: true, text: fixedText })
+  } catch (err) {
+    return next(err)
+  }
+})
+
 app.use((err, req, res, next) => {
   if (err?.message === 'INVALID_FILE_TYPE') {
     return res.status(400).json({ error: 'INVALID_FILE_TYPE' })
