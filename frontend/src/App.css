@@ -509,3 +509,48 @@ button.ghost {
   max-height: 60px;
   overflow: hidden;
 }
+
+.marker-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
+.marker-nav button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 0.85rem;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #475569;
+  min-width: unset;
+}
+
+.marker-nav button:hover {
+  background: #e2e8f0;
+  color: #1e293b;
+}
+
+.marker-nav-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #334155;
+  min-width: 40px;
+  text-align: center;
+}
+
+.lesson-nav {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.lesson-nav .marker-nav-label {
+  color: #1e40af;
+  min-width: 60px;
+}

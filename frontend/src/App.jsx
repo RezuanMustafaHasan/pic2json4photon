@@ -39,6 +39,9 @@ function App() {
   const lastSavedJson = useRef('')
   const dragImageId = useRef('')
   const dragLessonIndex = useRef(null)
+  const ocrTextareaRef = useRef(null)
+  const [currentMarkerIndex, setCurrentMarkerIndex] = useState(-1)
+  const [currentLessonIndex, setCurrentLessonIndex] = useState(-1)
 
   const selectedImage = useMemo(
     () => images.find((image) => image._id === selectedImageId) || images[0],
@@ -155,8 +158,8 @@ function App() {
         const response = await fetch(`${apiBase}/api/chapters/${selectedChapterId}/status`)
         const data = await response.json()
         setStatus(data)
-        const structStatus = data?.chapter?.processing?.structureStatus || ''
-        if (['processing', 'done', 'invalid', 'paused', 'failed'].includes(structStatus)) {
+        const ocrStatus = data?.chapter?.processing?.ocrStatus || ''
+        if (ocrStatus === 'done') {
           fetchJson(selectedChapterId)
         }
       } catch {
@@ -412,69 +415,11 @@ function App() {
     fetchStatus(selectedChapterId)
   }
 
-  const startStructure = async () => {
-    if (!selectedChapterId) {
-      setProcessError('Please select a chapter')
-      return
-    }
-    if (lessonNames.length === 0) {
-      setProcessError('Add at least one lesson')
-      return
-    }
-    setProcessError('')
-    const response = await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/structure`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: structuringModel,
-      }),
-    })
-    if (!response.ok) {
-      const data = await response.json()
-      setProcessError(data?.error || 'Failed to start structuring')
-      return
-    }
-    fetchStatus(selectedChapterId)
-  }
-
-  const pauseStructure = async () => {
-    if (!selectedChapterId) return
-    await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/structure/pause`, { method: 'POST' })
-    fetchStatus(selectedChapterId)
-  }
-
-  const resumeStructure = async () => {
-    if (!selectedChapterId) return
-    setProcessError('')
-    await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/structure/resume`, { method: 'POST' })
-    fetchStatus(selectedChapterId)
-  }
-
-  const restartStructure = async () => {
-    if (!selectedChapterId) return
-    setProcessError('')
-    const response = await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/structure/restart`, { method: 'POST' })
-    if (!response.ok) {
-      const data = await response.json()
-      setProcessError(data?.error || 'Failed to restart structuring')
-      return
-    }
-    fetchStatus(selectedChapterId)
-  }
-
   const abortOcr = async () => {
     if (!selectedChapterId) return
     setProcessError('')
     await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/ocr/abort`, { method: 'POST' })
     fetchStatus(selectedChapterId)
-  }
-
-  const abortStructure = async () => {
-    if (!selectedChapterId) return
-    setProcessError('')
-    await fetch(`${apiBase}/api/chapters/${selectedChapterId}/process/structure/abort`, { method: 'POST' })
-    fetchStatus(selectedChapterId)
-    fetchJson(selectedChapterId)
   }
 
   const loadOcrText = async () => {
@@ -540,6 +485,64 @@ function App() {
   const insertMarker = () => {
     setOcrText((prev) => prev + '\n$$$$$$\n')
   }
+
+  // Marker navigation helpers
+  const getMarkerPositions = useCallback((text) => {
+    const DELIMITER = '$$$$$$'
+    const positions = []
+    let idx = 0
+    while (true) {
+      const found = text.indexOf(DELIMITER, idx)
+      if (found === -1) break
+      positions.push(found)
+      idx = found + DELIMITER.length
+    }
+    return positions
+  }, [])
+
+  const markerCount = useMemo(() => getMarkerPositions(ocrText).length, [ocrText, getMarkerPositions])
+
+  const goToMarker = useCallback((index) => {
+    const positions = getMarkerPositions(ocrText)
+    if (positions.length === 0) return
+    const clamped = Math.max(0, Math.min(index, positions.length - 1))
+    setCurrentMarkerIndex(clamped)
+    const ta = ocrTextareaRef.current
+    if (!ta) return
+    const pos = positions[clamped]
+    ta.focus()
+    ta.setSelectionRange(pos, pos + 6)
+    // Scroll textarea so the marker is visible
+    const textBefore = ocrText.slice(0, pos)
+    const linesBefore = textBefore.split('\n').length
+    const lineHeight = 20 // approximate
+    ta.scrollTop = Math.max(0, (linesBefore - 3) * lineHeight)
+  }, [ocrText, getMarkerPositions])
+
+  const goToNextMarker = useCallback(() => {
+    const positions = getMarkerPositions(ocrText)
+    if (positions.length === 0) return
+    const next = currentMarkerIndex < positions.length - 1 ? currentMarkerIndex + 1 : 0
+    goToMarker(next)
+  }, [ocrText, currentMarkerIndex, getMarkerPositions, goToMarker])
+
+  const goToPrevMarker = useCallback(() => {
+    const positions = getMarkerPositions(ocrText)
+    if (positions.length === 0) return
+    const prev = currentMarkerIndex > 0 ? currentMarkerIndex - 1 : positions.length - 1
+    goToMarker(prev)
+  }, [ocrText, currentMarkerIndex, getMarkerPositions, goToMarker])
+
+  // Lesson navigation — just cycles through lesson names
+  const goToNextLesson = useCallback(() => {
+    if (lessonNames.length === 0) return
+    setCurrentLessonIndex((prev) => (prev < lessonNames.length - 1 ? prev + 1 : 0))
+  }, [lessonNames])
+
+  const goToPrevLesson = useCallback(() => {
+    if (lessonNames.length === 0) return
+    setCurrentLessonIndex((prev) => (prev > 0 ? prev - 1 : lessonNames.length - 1))
+  }, [lessonNames])
 
   const manualSplit = async () => {
     if (!selectedChapterId) {
@@ -677,21 +680,14 @@ function App() {
 
   const overallProgress = useMemo(() => {
     if (!status?.chapter) return 0
-    const ocr = status.chapter.processing?.ocrProgress || 0
-    const structure = status.chapter.processing?.structureProgress || 0
-    return Math.round((ocr + structure) / 2)
+    return status.chapter.processing?.ocrProgress || 0
   }, [status])
 
   const canStartOcr = Boolean(selectedChapterId && images.length > 0)
-  const canStartStructure = Boolean(selectedChapterId && lessonNames.length > 0)
   const ocrProcessing = status?.chapter?.processing?.ocrStatus === 'processing'
-  const structureProcessing = status?.chapter?.processing?.structureStatus === 'processing'
   const ocrPaused = status?.chapter?.processing?.ocrPaused === true || status?.chapter?.processing?.ocrStatus === 'paused'
-  const structurePaused = status?.chapter?.processing?.structurePaused === true || status?.chapter?.processing?.structureStatus === 'paused'
   const ocrFailed = status?.chapter?.processing?.ocrStatus === 'failed'
-  const structureFailed = status?.chapter?.processing?.structureStatus === 'failed'
   const ocrActive = ocrProcessing || ocrPaused
-  const structureActive = structureProcessing || structurePaused
   const lastError = status?.chapter?.processing?.lastError || ''
 
   return (
@@ -882,7 +878,7 @@ function App() {
         <h2>Processing Controls</h2>
         <div className="structuring-settings">
           <label>
-            LLM Model
+            LLM Model (for OCR &amp; text fixing)
             <select
               value={structuringModel}
               onChange={(event) => setStructuringModel(event.target.value)}
@@ -922,34 +918,6 @@ function App() {
           {(ocrActive || ocrFailed) && (
             <button className="danger" onClick={abortOcr}>
               Abort OCR (Reset)
-            </button>
-          )}
-          <button
-            className={`primary ${structureProcessing ? 'pulse' : ''}`}
-            onClick={startStructure}
-            disabled={!canStartStructure || structureProcessing || structurePaused}
-          >
-            Start LLM Structuring
-            {structureProcessing && <span className="spinner" />}
-          </button>
-          {structureProcessing && (
-            <button className="danger" onClick={pauseStructure}>
-              Pause Structuring
-            </button>
-          )}
-          {structurePaused && (
-            <button className="primary" onClick={resumeStructure}>
-              Resume Structuring
-            </button>
-          )}
-          {(structureFailed || structurePaused) && (
-            <button onClick={restartStructure}>
-              Restart Structuring
-            </button>
-          )}
-          {(structureActive || structureFailed) && (
-            <button className="danger" onClick={abortStructure}>
-              Abort Structuring (Reset)
             </button>
           )}
         </div>
@@ -1010,14 +978,6 @@ function App() {
             )}
           </div>
           <div className="progress-card">
-            <h3>LLM Structuring</h3>
-            <p>{status?.chapter?.processing?.structureProgress || 0}%</p>
-            <div className="status-line">
-              <span>Status: {status?.chapter?.processing?.structureStatus || 'idle'}{structurePaused ? ' (Paused)' : ''}</span>
-              {structureProcessing && <span className="spinner small" />}
-            </div>
-          </div>
-          <div className="progress-card">
             <h3>Overall Progress</h3>
             <p>{overallProgress}%</p>
           </div>
@@ -1047,6 +1007,20 @@ function App() {
           <button onClick={insertMarker} disabled={!ocrText} title="Insert $$$$$$ marker at the end">
             Insert $$$$$$ Marker
           </button>
+          {markerCount > 0 && (
+            <span className="marker-nav">
+              <button onClick={goToPrevMarker} title="Previous marker">◀</button>
+              <span className="marker-nav-label">{currentMarkerIndex >= 0 ? currentMarkerIndex + 1 : '–'} / {markerCount}</span>
+              <button onClick={goToNextMarker} title="Next marker">▶</button>
+            </span>
+          )}
+          {lessonNames.length > 0 && (
+            <span className="marker-nav lesson-nav">
+              <button onClick={goToPrevLesson} title="Previous lesson">◀</button>
+              <span className="marker-nav-label">{currentLessonIndex >= 0 && lessonNames[currentLessonIndex] ? lessonNames[currentLessonIndex] : 'Lessons'}</span>
+              <button onClick={goToNextLesson} title="Next lesson">▶</button>
+            </span>
+          )}
           <button
             onClick={fixTextWithLlm}
             disabled={!ocrText || fixingText}
@@ -1057,7 +1031,18 @@ function App() {
           </button>
         </div>
         {ocrError && <div className="error">{ocrError}</div>}
-        <textarea className="ocr-output" value={ocrText} onChange={(e) => setOcrText(e.target.value)} placeholder="Load OCR text, then add $$$$$$ markers to separate lessons..." />
+        <div className="lesson-input">
+          <span>Add Lesson Name (in order)
+          </span>
+          <input
+            type="text"
+            value={lessonInput}
+            onChange={(event) => setLessonInput(event.target.value)}
+            placeholder="Enter lesson name"
+          />
+          <button onClick={addLesson}>Add</button>
+        </div>
+        <textarea ref={ocrTextareaRef} className="ocr-output" value={ocrText} onChange={(e) => setOcrText(e.target.value)} placeholder="Load OCR text, then add $$$$$$ markers to separate lessons..." />
 
         {splitPreview && (
           <div className="split-preview">

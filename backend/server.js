@@ -70,30 +70,19 @@ const ChapterSchema = new mongoose.Schema(
       ocrProgress: { type: Number, default: 0 },
       structureProgress: { type: Number, default: 0 },
       ocrPaused: { type: Boolean, default: false },
-      structurePaused: { type: Boolean, default: false },
       lastError: { type: String, default: '' },
       lastUpdated: { type: Date, default: Date.now },
     },
     structuring: {
       model: { type: String, default: 'moonshotai/kimi-k2-instruct-0905' },
-      chunkSize: { type: Number, default: 1500 },
     },
+    editedOcrText: { type: String, default: '' },
     jsonOutput: { type: String, default: '' },
     jsonChecksum: { type: String, default: '' },
     ocrTextChecksum: { type: String, default: '' },
     jsonMetadata: {
       processingTimestamp: { type: Date },
       lessonBoundaries: { type: [String], default: [] },
-    },
-    structureState: {
-      cursor: { type: Number, default: 0 },
-      pendingText: { type: String, default: '' },
-      parts: { type: [String], default: [] },
-      processedChars: { type: Number, default: 0 },
-      chunkIndex: { type: Number, default: 0 },
-      lessonCursor: { type: Number, default: 0 },
-      partialJson: { type: String, default: '' },
-      totalChunks: { type: Number, default: 0 },
     },
   },
   { timestamps: true }
@@ -142,10 +131,6 @@ redis.on('error', (err) => {
   logger.warn({ err }, 'redis_connection_error')
 })
 const ocrQueue = new Queue('ocr-queue', {
-  connection: redis,
-  limiter: { max: 30, duration: 60000 },
-})
-const structureQueue = new Queue('structure-queue', {
   connection: redis,
   limiter: { max: 30, duration: 60000 },
 })
@@ -373,25 +358,6 @@ const safeJsonParse = (text) => {
   }
 }
 
-const computeOverlap = (a, b) => {
-  const maxLen = Math.min(a.length, b.length, 2000)
-  for (let len = maxLen; len >= 50; len -= 1) {
-    if (a.slice(-len) === b.slice(0, len)) {
-      return len
-    }
-  }
-  return 0
-}
-
-const mergeLessonContent = (current, next) => {
-  if (!current) return next
-  const overlap = computeOverlap(current, next)
-  if (overlap > 0) {
-    return current + next.slice(overlap)
-  }
-  return `${current}\n${next}`
-}
-
 const buildBaseJson = (chapter, lessonNames) => ({
   chapter_name: chapter.chapterName,
   chapter_number: chapter.chapterNumber,
@@ -412,15 +378,6 @@ const updateChapterOcrProgress = async (chapterId) => {
   await Chapter.findByIdAndUpdate(chapterId, {
     'processing.ocrProgress': progress,
     'processing.ocrStatus': done === total ? 'done' : 'processing',
-    'processing.lastUpdated': new Date(),
-  })
-}
-
-const updateChapterStructureProgress = async (chapterId, processed, total) => {
-  const progress = total === 0 ? 0 : Math.min(100, Math.round((processed / total) * 100))
-  await Chapter.findByIdAndUpdate(chapterId, {
-    'processing.structureProgress': progress,
-    'processing.structureStatus': progress >= 100 ? 'done' : 'processing',
     'processing.lastUpdated': new Date(),
   })
 }
@@ -739,53 +696,6 @@ app.post('/api/chapters/:id/process/ocr', ensureChapter, async (req, res, next) 
   }
 })
 
-app.post('/api/chapters/:id/process/structure', ensureChapter, async (req, res, next) => {
-  try {
-    if (!groqApiKeys.length) {
-      return res.status(400).json({ error: 'MISSING_GROQ_KEY' })
-    }
-    if (!req.chapter.lessonNames || req.chapter.lessonNames.length === 0) {
-      return res.status(400).json({ error: 'NO_LESSONS' })
-    }
-    const { model, chunkSize } = req.body || {}
-    if (model && typeof model !== 'string') {
-      return res.status(400).json({ error: 'INVALID_MODEL' })
-    }
-    if (chunkSize && Number.isNaN(Number(chunkSize))) {
-      return res.status(400).json({ error: 'INVALID_CHUNK_SIZE' })
-    }
-    const normalizedChunkSize = chunkSize
-      ? Math.max(300, Math.min(200000, Number(chunkSize)))
-      : undefined
-    await structureQueue.add(
-      'structure-chapter',
-      { chapterId: req.params.id },
-      { attempts: 2, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: true }
-    )
-    await Chapter.findByIdAndUpdate(req.params.id, {
-      'processing.structureStatus': 'processing',
-      'processing.structureProgress': 0,
-      'processing.structurePaused': false,
-      'processing.lastError': '',
-      'processing.lastUpdated': new Date(),
-      // Reset structure state for a fresh start
-      structureState: { cursor: 0, pendingText: '', parts: [], processedChars: 0, chunkIndex: 0, lessonCursor: 0, partialJson: '', totalChunks: 0 },
-      ...(model || normalizedChunkSize
-        ? {
-            structuring: {
-              model: model || req.chapter.structuring?.model || 'moonshotai/kimi-k2-instruct-0905',
-              chunkSize:
-                normalizedChunkSize || req.chapter.structuring?.chunkSize || 100000,
-            },
-          }
-        : {}),
-    })
-    return res.json({ queued: true })
-  } catch (err) {
-    return next(err)
-  }
-})
-
 // ── Pause / Resume / Restart / Abort endpoints ──────────────────────
 
 app.post('/api/chapters/:id/process/ocr/abort', ensureChapter, async (req, res, next) => {
@@ -798,23 +708,6 @@ app.post('/api/chapters/:id/process/ocr/abort', ensureChapter, async (req, res, 
       'processing.ocrPaused': false,
       'processing.lastError': '',
       'processing.lastUpdated': new Date(),
-    })
-    return res.json({ ok: true })
-  } catch (err) { return next(err) }
-})
-
-app.post('/api/chapters/:id/process/structure/abort', ensureChapter, async (req, res, next) => {
-  try {
-    await structureQueue.obliterate({ force: true }).catch(() => {})
-    await Chapter.findByIdAndUpdate(req.params.id, {
-      'processing.structureStatus': 'idle',
-      'processing.structureProgress': 0,
-      'processing.structurePaused': false,
-      'processing.lastError': '',
-      'processing.lastUpdated': new Date(),
-      jsonOutput: '',
-      jsonChecksum: '',
-      structureState: { cursor: 0, pendingText: '', parts: [], processedChars: 0, chunkIndex: 0, lessonCursor: 0, partialJson: '', totalChunks: 0 },
     })
     return res.json({ ok: true })
   } catch (err) { return next(err) }
@@ -878,51 +771,6 @@ app.post('/api/chapters/:id/process/ocr/restart', ensureChapter, async (req, res
   } catch (err) { return next(err) }
 })
 
-app.post('/api/chapters/:id/process/structure/pause', ensureChapter, async (req, res, next) => {
-  try {
-    await Chapter.findByIdAndUpdate(req.params.id, {
-      'processing.structurePaused': true,
-      'processing.lastUpdated': new Date(),
-    })
-    return res.json({ ok: true })
-  } catch (err) { return next(err) }
-})
-
-app.post('/api/chapters/:id/process/structure/resume', ensureChapter, async (req, res, next) => {
-  try {
-    await Chapter.findByIdAndUpdate(req.params.id, {
-      'processing.structurePaused': false,
-      'processing.structureStatus': 'processing',
-      'processing.lastUpdated': new Date(),
-    })
-    await structureQueue.add(
-      'structure-chapter',
-      { chapterId: req.params.id, resume: true },
-      { attempts: 2, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: true }
-    )
-    return res.json({ queued: true })
-  } catch (err) { return next(err) }
-})
-
-app.post('/api/chapters/:id/process/structure/restart', ensureChapter, async (req, res, next) => {
-  try {
-    if (!groqApiKeys.length) return res.status(400).json({ error: 'MISSING_GROQ_KEY' })
-    if (!req.chapter.lessonNames?.length) return res.status(400).json({ error: 'NO_LESSONS' })
-    await Chapter.findByIdAndUpdate(req.params.id, {
-      'processing.structureStatus': 'processing',
-      'processing.structurePaused': false,
-      'processing.lastError': '',
-      'processing.lastUpdated': new Date(),
-    })
-    await structureQueue.add(
-      'structure-chapter',
-      { chapterId: req.params.id, resume: true },
-      { attempts: 2, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: true }
-    )
-    return res.json({ queued: true })
-  } catch (err) { return next(err) }
-})
-
 app.get('/api/chapters/:id/status', ensureChapter, async (req, res, next) => {
   try {
     const total = await ImagePage.countDocuments({ chapterId: req.params.id })
@@ -940,6 +788,11 @@ app.get('/api/chapters/:id/status', ensureChapter, async (req, res, next) => {
 
 app.get('/api/chapters/:id/ocr-text', ensureChapter, async (req, res, next) => {
   try {
+    // Return the user-edited text (with $$$$$$ markers) if it exists
+    if (req.chapter.editedOcrText) {
+      return res.json({ text: req.chapter.editedOcrText })
+    }
+    // Otherwise reconstruct from per-page OCR texts
     const images = await ImagePage.find({ chapterId: req.params.id }).sort({ pageNumber: 1 })
     const text = images
       .map((image) => `Page ${image.pageNumber}\n${image.ocrText || ''}`)
@@ -956,7 +809,9 @@ app.patch('/api/chapters/:id/ocr-text', ensureChapter, async (req, res, next) =>
     if (typeof text !== 'string') {
       return res.status(400).json({ error: 'INVALID_TEXT' })
     }
-    // Split by "Page N" markers and update each image
+    // Save the full edited text (with $$$$$$ markers etc.) on the chapter
+    await Chapter.findByIdAndUpdate(req.params.id, { editedOcrText: text })
+    // Also update per-page OCR texts if Page N markers are present
     const sections = text.split(/(?=^Page \d+$)/m).filter(Boolean)
     for (const section of sections) {
       const match = section.match(/^Page (\d+)\n?([\s\S]*)$/)
@@ -1070,7 +925,7 @@ app.post('/api/chapters/:id/process/manual-split', ensureChapter, async (req, re
   }
 })
 
-// ── Fix Text with LLM: optionally clean up OCR text ─────────────────
+// ── Fix Text with LLM: send one lesson section at a time ────────────
 app.post('/api/chapters/:id/process/fix-text', ensureChapter, async (req, res, next) => {
   try {
     if (!groqApiKeys.length) {
@@ -1082,17 +937,19 @@ app.post('/api/chapters/:id/process/fix-text', ensureChapter, async (req, res, n
     }
 
     const modelName = model || req.chapter.structuring?.model || 'moonshotai/kimi-k2-instruct-0905'
+    const DELIMITER = '$$$$$$'
 
-    // Split text into manageable chunks for the LLM (max ~3000 chars each)
-    const CHUNK_SIZE = 3000
-    const textChunks = []
-    for (let i = 0; i < text.length; i += CHUNK_SIZE) {
-      textChunks.push(text.slice(i, i + CHUNK_SIZE))
-    }
+    // Split by $$$$$$ markers — send each section to LLM individually
+    const parts = text.split(DELIMITER)
 
-    let fixedText = ''
-    for (let i = 0; i < textChunks.length; i++) {
-      const chunk = textChunks[i]
+    const fixedParts = []
+    for (let i = 0; i < parts.length; i++) {
+      const section = parts[i]
+      // Skip empty sections
+      if (!section.trim()) {
+        fixedParts.push(section)
+        continue
+      }
       try {
         const result = await callGroq({
           model: modelName,
@@ -1103,25 +960,26 @@ app.post('/api/chapters/:id/process/fix-text', ensureChapter, async (req, res, n
                 'You are a text fixer for OCR output of a Bengali Physics textbook.\n'
                 + 'Fix broken sentences, incomplete equations, obvious OCR errors, and formatting inconsistencies.\n'
                 + 'Preserve the meaning and structure exactly. Do NOT add new content, remove content, or rearrange anything.\n'
-                + 'Preserve any $$$$$$ markers exactly as they are — do NOT remove or modify them.\n'
                 + 'Output ONLY the fixed text, nothing else. No explanations, no markdown wrapping.',
             },
             {
               role: 'user',
-              content: chunk,
+              content: section,
             },
           ],
-          maxTokens: 4096,
+          maxTokens: 8192,
           temperature: 0.1,
         })
-        fixedText += result.content
+        fixedParts.push(result.content)
       } catch (err) {
-        logger.warn({ chunkIndex: i, error: err.message }, 'fix_text_chunk_failed')
-        // On failure, keep original chunk
-        fixedText += chunk
+        logger.warn({ sectionIndex: i, error: err.message }, 'fix_text_section_failed')
+        // On failure, keep original section
+        fixedParts.push(section)
       }
     }
 
+    // Re-join with the same $$$$$$ delimiter
+    const fixedText = fixedParts.join(DELIMITER)
     return res.json({ ok: true, text: fixedText })
   } catch (err) {
     return next(err)
@@ -1195,336 +1053,6 @@ const start = async () => {
           retries: attemptsMade,
         })
         await Chapter.findByIdAndUpdate(image.chapterId, {
-          'processing.lastError': error.message,
-          'processing.lastUpdated': new Date(),
-        })
-        throw error
-      }
-    },
-    { connection: redis, concurrency: 1 }
-  )
-
-  new Worker(
-    'structure-queue',
-    async (job) => {
-      const chapter = await Chapter.findById(job.data.chapterId)
-      if (!chapter) return
-      const isResume = job.data.resume === true
-
-      // Check if paused upfront
-      if (chapter.processing?.structurePaused) {
-        logger.info({ chapterId: chapter._id }, 'structure_paused_skipping')
-        return
-      }
-
-      let baseJson = null
-      let lessonCursor = 0
-      let lastChunkIndex = 0
-      let chunks = []
-
-      try {
-        const images = await ImagePage.find({ chapterId: chapter._id }).sort({ pageNumber: 1 })
-        const totalText = images
-          .map((img) => `Page ${img.pageNumber}\n${img.ocrText || ''}`)
-          .join('\n\n')
-        const totalLength = totalText.length
-        const lessonNames = chapter.lessonNames || []
-        const modelName = chapter.structuring?.model || 'moonshotai/kimi-k2-instruct-0905'
-
-        if (totalLength === 0) {
-          const emptyJson = buildBaseJson(chapter, lessonNames)
-          logger.warn({ chapterId: chapter._id }, 'structure_no_ocr_text')
-          await Chapter.findByIdAndUpdate(chapter._id, {
-            jsonOutput: JSON.stringify(emptyJson, null, 2),
-            'processing.structureProgress': 100,
-            'processing.structureStatus': 'done',
-            'processing.lastUpdated': new Date(),
-          })
-          return
-        }
-
-        // ── helpers ──────────────────────────────────────────────
-        let tokensUsedInWindow = 0
-        let windowStart = Date.now()
-
-        const waitForRateLimit = async (tokensNeeded) => {
-          const now = Date.now()
-          const elapsed = now - windowStart
-          if (elapsed >= 60000) { tokensUsedInWindow = 0; windowStart = now }
-          if (tokensUsedInWindow + tokensNeeded > 9000) {
-            const waitTime = 60000 - elapsed + 2000
-            logger.info({ waitTime, tokensUsedInWindow, tokensNeeded }, 'rate_limit_wait')
-            await wait(Math.max(waitTime, 1000))
-            tokensUsedInWindow = 0
-            windowStart = Date.now()
-          }
-        }
-
-        const callLlm = async (msgs, maxTok) => {
-          const MAX_RETRIES = 4
-          for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
-            try {
-              const est = msgs.reduce((s, m) => s + (typeof m.content === 'string' ? m.content.length * 2 : 500), 0) + maxTok
-              await waitForRateLimit(est)
-              const result = await callGroq({ model: modelName, messages: msgs, maxTokens: maxTok, temperature: 0 })
-              const actual = (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0)
-              tokensUsedInWindow += actual || est
-              return result.content
-            } catch (err) {
-              const msg = err?.message || ''
-              if (msg.includes('429') || msg.includes('rate_limit')) {
-                const m = msg.match(/try again in (\d+(\.\d+)?)s/)
-                const sec = m ? parseFloat(m[1]) : 60
-                logger.warn({ attempt, sec }, 'rate_limit_waiting')
-                await wait(sec * 1000 + 2000)
-                tokensUsedInWindow = 0; windowStart = Date.now()
-                continue
-              }
-              if (attempt < MAX_RETRIES - 1) { logger.warn({ attempt, error: msg }, 'llm_retry'); await wait(5000); continue }
-              throw err
-            }
-          }
-          throw new Error('LLM_MAX_RETRIES')
-        }
-
-        const saveJsonToDb = async () => {
-          baseJson.processing_timestamp = new Date().toISOString()
-          const jsonStr = JSON.stringify(baseJson, null, 2)
-          await Chapter.findByIdAndUpdate(chapter._id, {
-            jsonOutput: jsonStr,
-            jsonChecksum: hashBuffer(Buffer.from(jsonStr, 'utf-8')),
-            jsonMetadata: { processingTimestamp: new Date(), lessonBoundaries: lessonNames },
-            'processing.lastUpdated': new Date(),
-          })
-        }
-
-        const saveStructureState = async (chunkIdx, status) => {
-          await Chapter.findByIdAndUpdate(chapter._id, {
-            structureState: {
-              chunkIndex: chunkIdx,
-              lessonCursor,
-              partialJson: JSON.stringify(baseJson),
-              totalChunks: chunks.length,
-              processedChars: chunkIdx * CHUNK_CHARS,
-              cursor: chunkIdx,
-              pendingText: '',
-              parts: [],
-            },
-            'processing.structureStatus': status,
-            'processing.lastUpdated': new Date(),
-          })
-          await saveJsonToDb()
-        }
-
-        // ── split text into chunks ──────────────────────────────
-        const CHUNK_CHARS = 600
-        for (let i = 0; i < totalLength; i += CHUNK_CHARS) {
-          chunks.push(totalText.slice(i, i + CHUNK_CHARS))
-        }
-
-        // ── Restore state if resuming ───────────────────────────
-        let startChunkIndex = 0
-        if (isResume && chapter.structureState?.chunkIndex > 0 && chapter.structureState?.partialJson) {
-          try {
-            baseJson = JSON.parse(chapter.structureState.partialJson)
-            lessonCursor = chapter.structureState.lessonCursor || 0
-            startChunkIndex = chapter.structureState.chunkIndex || 0
-            logger.info({ startChunkIndex, lessonCursor, totalChunks: chunks.length }, 'structure_resuming')
-          } catch {
-            baseJson = buildBaseJson(chapter, lessonNames)
-            lessonCursor = 0
-            startChunkIndex = 0
-          }
-        } else {
-          baseJson = buildBaseJson(chapter, lessonNames)
-        }
-
-        logger.info({ totalChunks: chunks.length, totalLength, lessons: lessonNames.length, model: modelName, startChunkIndex }, 'structure_start')
-        if (startChunkIndex === 0) {
-          await saveJsonToDb() // save empty skeleton immediately
-        }
-
-        // ── Sequential cursor approach ──────────────────────────
-        // The OCR text is in page order, and lessons appear sequentially.
-        // We maintain a cursor pointing to the current lesson.
-        // For each chunk we ask: does it belong entirely to the current lesson,
-        // or does the NEXT lesson begin somewhere in it?
-        // If a split is found, we advance the cursor and check if the remaining
-        // text has ANOTHER transition (a chunk can span 2-3 consecutive lessons).
-        // The cursor only moves forward — never backwards.
-
-        for (let ci = startChunkIndex; ci < chunks.length; ci += 1) {
-          lastChunkIndex = ci
-
-          // ── Check pause flag between chunks ────────────────────
-          const freshChapter = await Chapter.findById(chapter._id, { 'processing.structurePaused': 1, 'processing.structureStatus': 1 })
-          if (freshChapter?.processing?.structurePaused || freshChapter?.processing?.structureStatus === 'aborted') {
-            await saveStructureState(ci, freshChapter?.processing?.structureStatus === 'aborted' ? 'aborted' : 'paused')
-            logger.info({ chapterId: chapter._id, chunkIndex: ci }, 'structure_paused_mid_processing')
-            return
-          }
-
-          let remainingText = chunks[ci].trim()
-          if (!remainingText) continue
-
-          // Process this chunk — may contain multiple lesson transitions
-          const MAX_SPLITS_PER_CHUNK = 5 // safety limit
-          let splitCount = 0
-
-          while (remainingText && splitCount < MAX_SPLITS_PER_CHUNK) {
-            splitCount += 1
-            const currentLesson = baseJson.lessons[lessonCursor]
-            const nextLesson = lessonCursor + 1 < baseJson.lessons.length ? baseJson.lessons[lessonCursor + 1] : null
-
-            // If past the last lesson, append everything to the last one
-            if (!currentLesson) {
-              const last = baseJson.lessons[baseJson.lessons.length - 1]
-              if (last) last.content = last.content ? `${last.content}\n${remainingText}` : remainingText
-              remainingText = ''
-              break
-            }
-
-            // Only one lesson left — everything goes here, no LLM needed
-            if (!nextLesson) {
-              currentLesson.content = currentLesson.content ? `${currentLesson.content}\n${remainingText}` : remainingText
-              remainingText = ''
-              break
-            }
-
-            // Ask LLM: does the next lesson start in this text?
-            try {
-              const llmResp = await callLlm(
-                [
-                  {
-                    role: 'system',
-                    content:
-                      'You are processing a Bengali textbook page by page. Text is sequential.\n'
-                      + 'You will receive a chunk of text, the CURRENT lesson name, and the NEXT lesson name.\n'
-                      + 'Decide: does the next lesson BEGIN somewhere inside this chunk?\n\n'
-                      + 'Reply with ONLY a JSON object (no extra text):\n'
-                      + '- If the chunk belongs entirely to the current lesson:\n'
-                      + '  {"split":false,"current_text":"<the full chunk text>"}\n'
-                      + '- If the next lesson starts in this chunk, split the text:\n'
-                      + '  {"split":true,"current_text":"<text belonging to current lesson>","next_text":"<text belonging to next lesson and beyond>"}\n'
-                      + 'Rules:\n'
-                      + '- current_text + next_text must cover ALL the original text, nothing lost.\n'
-                      + '- A lesson transition is indicated by a heading, title, numbered section, or topic change matching the next lesson name.\n'
-                      + '- If unsure, set split to false.\n'
-                      + '- next_text may contain further lesson transitions — that will be handled separately.',
-                  },
-                  {
-                    role: 'user',
-                    content:
-                      `CURRENT lesson: "${currentLesson.lesson_name}"\n`
-                      + `NEXT lesson: "${nextLesson.lesson_name}"\n\n`
-                      + `--- TEXT ---\n${remainingText}`,
-                  },
-                ],
-                512
-              )
-
-              logger.debug({ ci, lessonCursor, splitCount, preview: (llmResp || '').slice(0, 120) }, 'seq_chunk_resp')
-
-              const parsed = safeJsonParse(llmResp)
-
-              if (parsed.split === true) {
-                // Text before the split goes to the current lesson
-                if (parsed.current_text) {
-                  currentLesson.content = currentLesson.content
-                    ? `${currentLesson.content}\n${parsed.current_text}`
-                    : parsed.current_text
-                }
-                logger.info({ ci, from: currentLesson.lesson_name, to: nextLesson.lesson_name }, 'lesson_transition')
-                // Advance cursor
-                lessonCursor += 1
-                // Continue with the remaining text — it may have another transition
-                remainingText = (parsed.next_text || '').trim()
-                if (!remainingText) break
-                // Loop again to check if next_text has yet another transition
-                continue
-              } else {
-                // No split — entire text belongs to current lesson
-                const text = parsed.current_text || remainingText
-                currentLesson.content = currentLesson.content ? `${currentLesson.content}\n${text}` : text
-                remainingText = ''
-                break
-              }
-            } catch (err) {
-              // On LLM failure, just append to the current lesson (safe fallback)
-              logger.warn({ ci, error: err.message }, 'seq_chunk_llm_failed_fallback')
-              currentLesson.content = currentLesson.content ? `${currentLesson.content}\n${remainingText}` : remainingText
-              remainingText = ''
-              break
-            }
-          }
-
-          // If we hit the safety limit, dump remaining text into current lesson
-          if (remainingText) {
-            const lesson = baseJson.lessons[lessonCursor] || baseJson.lessons[baseJson.lessons.length - 1]
-            if (lesson) lesson.content = lesson.content ? `${lesson.content}\n${remainingText}` : remainingText
-          }
-
-          const pct = Math.round(((ci + 1) / chunks.length) * 95)
-          await Chapter.findByIdAndUpdate(chapter._id, {
-            'processing.structureProgress': pct,
-            'processing.structureStatus': 'processing',
-            'processing.lastUpdated': new Date(),
-          })
-
-          if ((ci + 1) % 3 === 0 || ci === chunks.length - 1) {
-            await saveJsonToDb()
-          }
-        }
-
-        // ── Final save ──────────────────────────────────────────
-        baseJson.processing_timestamp = new Date().toISOString()
-        const finalJson = JSON.stringify(baseJson, null, 2)
-        const isValid = validateJson(baseJson)
-        const orderOk = lessonNames.every((n, i) => baseJson.lessons[i]?.lesson_name === n)
-
-        await Chapter.findByIdAndUpdate(chapter._id, {
-          jsonOutput: finalJson,
-          jsonChecksum: hashBuffer(Buffer.from(finalJson, 'utf-8')),
-          jsonMetadata: { processingTimestamp: new Date(), lessonBoundaries: lessonNames },
-          structureState: { cursor: chunks.length, pendingText: '', parts: [], processedChars: totalLength, chunkIndex: chunks.length, lessonCursor, partialJson: finalJson, totalChunks: chunks.length },
-          'processing.structureProgress': 100,
-          'processing.structureStatus': !isValid || !orderOk ? 'invalid' : 'done',
-          'processing.lastError': !isValid ? JSON.stringify({ schemaErrors: validateJson.errors || [], orderOk }) : '',
-          'processing.lastUpdated': new Date(),
-        })
-
-        logger.info({
-          valid: isValid, orderOk, lessonCursor,
-          totalContent: baseJson.lessons.reduce((s, l) => s + (l.content?.length || 0), 0),
-        }, 'structure_complete')
-      } catch (error) {
-        logger.error({ error: error.message, stack: error.stack }, 'structure_worker_error')
-        // Save state for recovery on restart
-        if (baseJson && chunks.length > 0) {
-          try {
-            await Chapter.findByIdAndUpdate(chapter._id, {
-              structureState: {
-                chunkIndex: lastChunkIndex,
-                lessonCursor,
-                partialJson: JSON.stringify(baseJson),
-                totalChunks: chunks.length,
-                processedChars: lastChunkIndex * 600,
-                cursor: lastChunkIndex,
-                pendingText: '',
-                parts: [],
-              },
-            })
-            const jsonStr = JSON.stringify(baseJson, null, 2)
-            await Chapter.findByIdAndUpdate(chapter._id, {
-              jsonOutput: jsonStr,
-              jsonChecksum: hashBuffer(Buffer.from(jsonStr, 'utf-8')),
-            })
-          } catch (saveErr) {
-            logger.error({ saveErr: saveErr.message }, 'structure_state_save_failed')
-          }
-        }
-        await Chapter.findByIdAndUpdate(chapter._id, {
-          'processing.structureStatus': 'failed',
           'processing.lastError': error.message,
           'processing.lastUpdated': new Date(),
         })
