@@ -72,3 +72,8 @@
     "কেন্দ্রমুখী বল ও কেন্দ্রবিমুখী বলের ব্যবহার : যানবাহন ও রাস্তার বাঁক",
     "সংঘর্ষ (Collision)",
     "ঘর্ষণ"
+
+GROQ_API_KEY=
+GROQ_API_KEY_2=
+GROQ_API_KEY_3=
+REDIS_URL=redis://localhost:6379

@@ -1020,7 +1020,7 @@ const start = async () => {
         const rotated = await sharp(buffer).rotate(image.rotation || 0).toBuffer()
         const base64 = rotated.toString('base64')
         const { content } = await callGroq({
-          model: 'meta-llama/llama-4-maverick-17b-128e-instruct',
+          model: 'meta-llama/llama-4-scout-17b-16e-instruct',
           messages: [
             {
               role: 'system',
